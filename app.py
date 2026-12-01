@@ -8,11 +8,12 @@ import os
 import pickle
 import tensorflow as tf
 from tensorflow import keras
+from cnn_model import ECGAuthenticationCNN
 from sklearn.model_selection import train_test_split
+from complexity_counts import COLORS
 import matplotlib.pyplot as plt
 
 from data_preprocessing import PTBDataPreprocessor
-from cnn_model import ECGAuthenticationCNN
 from authentication_system import ECGAuthenticator
 from optimization import WeightOptimizer
 
@@ -79,7 +80,14 @@ MODEL_DEPENDENT_KEYS = [
 def clear_session_keys(keys):
     for k in keys:
         st.session_state.pop(k, None)
-
+if ('cnn' not in st.session_state
+        and os.path.exists('trained_model.keras') and os.path.exists('splits.npz')):
+    _d = np.load('splits.npz', allow_pickle=True)
+    for _k in ['X', 'y', 'subjects', 'X_train', 'X_test', 'y_train', 'y_test']:
+        st.session_state[_k] = _d[_k]
+    _cnn = ECGAuthenticationCNN(input_shape=(200, 1), num_classes=len(np.unique(_d['y'])))
+    _cnn.model = tf.keras.models.load_model('trained_model.keras')
+    st.session_state['cnn'] = _cnn
 
 @st.cache_data
 def load_or_process_data():
@@ -192,7 +200,7 @@ def plot_complexity_comparison(results):
     multiplications = [results[m]['operations']['multiplication'] for m in models]
     additions = [results[m]['operations']['addition'] for m in models]
     bit_shifts = [results[m]['operations']['bit_shift'] for m in models]
-    inversions = [results[m]['operations']['inversion'] for m in models]
+    comparisons = [results[m]['operations']['comparison'] for m in models]
 
     # Setup the plot with an explicit light theme so it stays readable
     # regardless of any global Matplotlib style set elsewhere in the app.
@@ -206,10 +214,10 @@ def plot_complexity_comparison(results):
     bottom_shift = bottom_add + np.array(additions)
     bottom_inv = bottom_shift + np.array(bit_shifts)
 
-    ax.bar(x, multiplications, width, label='Multiplications (3 cycles)', color='#1f77b4')
-    ax.bar(x, additions, width, bottom=multiplications, label='Additions (1 cycle)', color='#ff7f0e')
-    ax.bar(x, bit_shifts, width, bottom=bottom_add, label='Bit Shifts (1 cycle)', color='#2ca02c')
-    ax.bar(x, inversions, width, bottom=bottom_shift, label='Inversions (1 cycle)', color='#d62728')
+    ax.bar(x, multiplications, width, label='Multiplications (3 cycles)', color=COLORS['multiplication'])
+    ax.bar(x, additions, width, bottom=multiplications, label='Additions/Subtractions (1 cycle)', color=COLORS['addition'])
+    ax.bar(x, bit_shifts, width, bottom=bottom_add, label='Bit Shifts (1 cycle)', color=COLORS['bit_shift'])
+    ax.bar(x, comparisons, width, bottom=bottom_shift, label='Comparisons, ReLU/pool (1 cycle)', color=COLORS['comparison'])
 
     # Formatting
     ax.set_ylabel('Number of Operations', color='black')
@@ -237,7 +245,7 @@ def plot_operations_comparison(optimization_results):
 
     variant_labels = {
         'original': 'Original',
-        'binary': 'Binary',
+        'binary': 'Binary (conv3)',
         'approx_n1': 'Approx (n=1)',
         'approx_n2': 'Approx (n=2)',
         'approx_n3': 'Approx (n=3)'
@@ -246,15 +254,15 @@ def plot_operations_comparison(optimization_results):
     labels = [variant_labels.get(v, v) for v in variants]
 
     mult = [optimization_results[v]['operations']['multiplication'] for v in variants]
-    inv = [optimization_results[v]['operations']['inversion'] for v in variants]
+    cmp_ = [optimization_results[v]['operations']['comparison'] for v in variants]
     shift = [optimization_results[v]['operations']['bit_shift'] for v in variants]
     add = [optimization_results[v]['operations']['addition'] for v in variants]
 
     fig = go.Figure(data=[
-        go.Bar(name='Multiplication', x=labels, y=mult, marker_color='#1f77b4'),# Blue
-        go.Bar(name='Inversion', x=labels, y=inv, marker_color='#2ca02c'),      # Green
-        go.Bar(name='Bit Shift', x=labels, y=shift, marker_color='#ff7f0e'),    # Orange
-        go.Bar(name='Addition', x=labels, y=add, marker_color='#d62728')        # Red
+        go.Bar(name='Multiplication', x=labels, y=mult, marker_color=COLORS['multiplication']),
+        go.Bar(name='Addition/Subtraction', x=labels, y=add, marker_color=COLORS['addition']),
+        go.Bar(name='Bit Shift', x=labels, y=shift, marker_color=COLORS['bit_shift']),
+        go.Bar(name='Comparison (ReLU/pool)', x=labels, y=cmp_, marker_color=COLORS['comparison'])
     ])
 
     fig.update_layout(
@@ -379,6 +387,7 @@ elif page == "2. Model Training":
             with st.spinner("Training model... This may take a few minutes."):
                 num_classes = len(np.unique(y))
                 cnn = ECGAuthenticationCNN(input_shape=(200, 1), num_classes=num_classes)
+                tf.keras.utils.set_random_seed(42)
                 cnn.build_model()
                 cnn.compile_model()
 
@@ -403,6 +412,11 @@ elif page == "2. Model Training":
                 )
 
                 st.session_state['cnn'] = cnn
+                cnn.model.save('trained_model.keras')
+                np.savez('splits.npz',
+                         X=X, y=y,
+                         subjects=np.array(st.session_state['subjects'], dtype=object),
+                         X_train=X_train, X_test=X_test, y_train=y_train, y_test=y_test)                
                 st.session_state['history'] = history
 
                 final_acc = history.history['accuracy'][-1]
@@ -518,6 +532,10 @@ elif page == "4. Authentication Testing":
                 col3.metric("FRR (False Reject)", f"{results['frr']*100:.2f}%")
                 col4.metric("EER", f"{results['eer']*100:.2f}%")
 
+                col5, col6 = st.columns(2)
+                col5.metric("AUC", f"{results['roc_auc']:.4f}")
+                col6.metric("FAR @ FRR=1%", f"{results['far_at_frr1']*100:.2f}%")
+
                 st.subheader("ROC Curve")
                 fig_roc = plot_roc_curve(results['fpr'], results['tpr'], results['roc_auc'])
                 st.plotly_chart(fig_roc, use_container_width=True, theme=None)
@@ -532,18 +550,19 @@ elif page == "5. Optimization & Results":
     st.markdown("""
     **Low Complexity Improvements**:
 
-    1. **Binary Weights**: Apply SIGN function to convert weights to {+1, -1}
-       - Replaces multiplications with simple inversions
+    1. **Binary Weights** (third conv layer only): w_b = alpha_f * sign(w), alpha_f = mean|w| per filter
+       - conv3 products become additions/subtractions; one scaling multiply per conv3 output
 
     2. **Approximate Weights**: Use exponential representation (w = 2^a + 2^b + ...)
        - Replaces multiplications with bit shifts and additions
        - Parameter n controls approximation accuracy
 
-    **CPU Cycle Calculation** (CORTEX M4 architecture):
-    - Multiplication: 1 cycles
-    - Inversion: 1 cycle
-    - Bit Shift: 1 cycle
-    - Addition: 1 cycle
+    **CPU Cycle Model** (abstract model used in the paper, not a measurement):
+    - Multiplication: 3 cycles
+    - Addition / subtraction: 1 cycle
+    - Bit shift: 1 cycle
+    - Comparison (ReLU, max-pool): 1 cycle
+    - MAC accumulations and ReLU/pool are counted; softmax layer excluded
     """)
 
     if 'cnn' not in st.session_state:
@@ -564,26 +583,16 @@ elif page == "5. Optimization & Results":
                 st.success("\u2713 Optimization evaluation complete!")
 
         if 'optimization_results' in st.session_state:
+            st.session_state['optimization_results'] = {
+                k: v for k, v in st.session_state['optimization_results'].items()
+                if not k.endswith('_floor')}
             results = st.session_state['optimization_results']
-
             st.subheader("Accuracy Comparison")
 
             df_acc = pd.DataFrame({
-                'Variant': ['Original', 'Binary', 'Approx (n=1)', 'Approx (n=2)', 'Approx (n=3)'],
-                'Accuracy (%)': [
-                    results['original']['accuracy'] * 100,
-                    results['binary']['accuracy'] * 100,
-                    results['approx_n1']['accuracy'] * 100,
-                    results['approx_n2']['accuracy'] * 100,
-                    results['approx_n3']['accuracy'] * 100
-                ],
-                'CPU Cycles': [
-                    results['original']['cpu_cycles'],
-                    results['binary']['cpu_cycles'],
-                    results['approx_n1']['cpu_cycles'],
-                    results['approx_n2']['cpu_cycles'],
-                    results['approx_n3']['cpu_cycles']
-                ]
+                'Variant': list(results.keys()),
+                'Accuracy (%)': [results[k]['accuracy'] * 100 for k in results],
+                'CPU Cycles': [results[k]['cpu_cycles'] for k in results],
             })
 
             st.dataframe(df_acc, use_container_width=True)
@@ -624,7 +633,7 @@ elif page == "5. Optimization & Results":
                 ops_data.append({
                     'Variant': variant,
                     'Multiplication': ops['multiplication'],
-                    'Inversion': ops['inversion'],
+                    'Comparison': ops['comparison'],
                     'Bit Shift': ops['bit_shift'],
                     'Addition': ops['addition'],
                     'Total CPU Cycles': data['cpu_cycles']
@@ -1007,6 +1016,7 @@ elif page == "8. Cross-Validation":
                         'FAR': results['far'],
                         'FRR': results['frr'],
                         'EER': results['eer'],
+                        'FAR@FRR1%': results['far_at_frr1'],
                         'AUC': results['roc_auc']
                     })
 
@@ -1033,6 +1043,14 @@ elif page == "8. Cross-Validation":
                 frrs = [r['FRR'] for r in cv_results]
                 col3.metric("Mean FRR", f"{np.mean(frrs)*100:.2f}%")
                 col3.metric("Std Dev", f"{np.std(frrs)*100:.2f}%")
+
+                col4, col5 = st.columns(2)
+                eers = [r['EER'] for r in cv_results]
+                col4.metric("Mean EER", f"{np.mean(eers)*100:.2f}%")
+                col4.metric("Std Dev", f"{np.std(eers)*100:.2f}%")
+                aucs = [r['AUC'] for r in cv_results]
+                col5.metric("Mean AUC", f"{np.mean(aucs):.4f}")
+                col5.metric("Std Dev", f"{np.std(aucs):.4f}")
 
                 st.subheader("Performance Across Splits")
                 fig = go.Figure()

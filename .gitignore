@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+trained_model.keras
+.venv/
+venv/
+.env

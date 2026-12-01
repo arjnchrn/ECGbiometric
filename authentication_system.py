@@ -24,8 +24,10 @@ class ECGAuthenticator:
         print(f"Enrolled {len(self.enrolled_users)} users")
     
     def calculate_euclidean_distance(self, feature1, feature2):
-        """Calculate Euclidean distance between two feature vectors"""
-        return np.sqrt(np.sum((feature1 - feature2) ** 2))
+        """Squared Euclidean distance. The sqrt is dropped: it is monotonic, so
+        the ranking, ROC, AUC, EER, FAR and FRR are unchanged, and the threshold
+        (set from these same scores) is simply in squared units."""
+        return np.sum((feature1 - feature2) ** 2)
     
     def authenticate(self, test_features, threshold=None):
         """Authenticate using Euclidean distance matching"""
@@ -77,6 +79,9 @@ class ECGAuthenticator:
         
         fpr, tpr, thresholds = roc_curve(y_true, y_scores)
         roc_auc = auc(fpr, tpr)
+
+        # FAR at the first operating point where FRR <= 1% (TPR >= 0.99)
+        far_at_frr1 = fpr[np.argmax(tpr >= 0.99)]
         
         eer_idx = np.argmin(np.abs(fpr - (1 - tpr)))
         eer = fpr[eer_idx]
@@ -96,6 +101,7 @@ class ECGAuthenticator:
             'frr': frr,
             'eer': eer,
             'roc_auc': roc_auc,
+            'far_at_frr1': far_at_frr1,
             'fpr': fpr,
             'tpr': tpr,
             'threshold': eer_threshold

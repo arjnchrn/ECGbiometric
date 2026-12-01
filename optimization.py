@@ -2,6 +2,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow import keras
 import copy
+from complexity_counts import count, cycles
 
 class WeightOptimizer:
     def __init__(self, model):
@@ -16,41 +17,21 @@ class WeightOptimizer:
         binary_weights[binary_weights == 0] = 1
         return binary_weights * scaling_factor
     
-    def approximate_weight_transform(self, weights, n=1):
-        """Approximate weights using exponential representation"""
-        approx_weights = np.zeros_like(weights)
-        
-        for i in range(len(weights.flat)):
-            w = weights.flat[i]
-            
-            if w == 0:
-                approx_weights.flat[i] = 0
-                continue
-            
-            sign = np.sign(w)
-            abs_w = np.abs(w)
-            
-            if abs_w < 1e-10:
-                approx_weights.flat[i] = 0
-                continue
-            
-            log_w = np.log2(abs_w)
-            base_exp = int(np.floor(log_w))
-            
-            approx_sum = 2 ** base_exp
-            
-            for j in range(1, n):
-                remainder = abs_w - approx_sum
-                if remainder <= 0:
-                    break
-                log_remainder = np.log2(remainder) if remainder > 0 else base_exp - 10
-                next_exp = int(np.floor(log_remainder))
-                approx_sum += 2 ** next_exp
-            
-            approx_weights.flat[i] = sign * approx_sum
-        
-        return approx_weights
-    
+    def approximate_weight_transform(self, weights, n=1, rounding='round'):
+        """Greedy signed power-of-two decomposition: w ~ sum_i s_i * 2^a_i."""
+        rnd = np.round if rounding == 'round' else np.floor
+        approx = np.zeros_like(weights)
+        r = weights.astype(np.float64).copy()
+        for _ in range(n):
+            mag = np.abs(r)
+            nz = mag > 1e-12
+            a = np.zeros_like(r)
+            a[nz] = rnd(np.log2(mag[nz]))
+            term = np.where(nz, np.sign(r) * 2.0 ** a, 0.0)
+            approx += term
+            r -= term
+        return approx.astype(weights.dtype)
+
     def create_binary_model(self):
         """Create model with binary weights using per-filter scaling"""
         binary_model = keras.models.clone_model(self.original_model)
@@ -97,99 +78,25 @@ class WeightOptimizer:
         return binary_model
 
 
-    def create_approximate_model(self, n=1):
+    def create_approximate_model(self, n=1, rounding='round'):
         """Create model with approximate weights"""
         approx_model = keras.models.clone_model(self.original_model)
         approx_model.set_weights(self.original_model.get_weights())
-        
         for layer in approx_model.layers:
             if isinstance(layer, (keras.layers.Conv1D, keras.layers.Dense)):
                 weights = layer.get_weights()
                 if len(weights) > 0:
-                    approx_kernel = self.approximate_weight_transform(weights[0], n=n)
-                    weights[0] = approx_kernel
+                    weights[0] = self.approximate_weight_transform(weights[0], n=n, rounding=rounding)
                     layer.set_weights(weights)
-        
-        self.optimized_models[f'approx_n{n}'] = approx_model
+        suffix = '' if rounding == 'round' else '_floor'
+        self.optimized_models[f'approx_n{n}{suffix}'] = approx_model
         return approx_model
-    
+
     def count_operations(self, model, variant_type='original'):
-        """Count operations for complexity analysis"""
-        total_mult = total_inv = total_shift = total_add = 0
-        n = 1
-
-        if 'approx' in variant_type:
-            try:
-                n = int(variant_type.split('n')[-1])
-            except:
-                n = 1
-
-        for layer in model.layers:
-            if isinstance(layer, keras.layers.Conv1D):
-                weights = layer.get_weights()
-                if len(weights) > 0:
-                    kernel = weights[0]
-                    try:
-                        shape = getattr(layer, "output_shape", None)
-                        if shape is None or not hasattr(shape, "__len__"):
-                            shape = getattr(layer.output, "shape", None)
-                        if shape is not None and len(shape) > 1:
-                            output_length = shape[1] if shape[1] is not None else 100
-                            num_filters = shape[2] if len(shape) > 2 else kernel.shape[-1]
-                        else:
-                            output_length, num_filters = 100, kernel.shape[-1]
-                    except Exception:
-                        output_length, num_filters = 100, kernel.shape[-1]
-
-                    kernel_size, input_channels = kernel.shape[0], kernel.shape[1]
-                    ops_per_output = kernel_size * input_channels
-                    total_ops = ops_per_output * num_filters * output_length
-
-                    if variant_type == 'binary':
-                        total_inv += total_ops
-                    elif 'approx' in variant_type:
-                        total_shift += total_ops * n
-                        total_add += total_ops * (n - 1) # n shifts need n-1 additions
-                        # Assuming some sign inversions are still needed
-                        total_inv += int(total_ops * 0.1) # Small overhead
-                    else: # 'original'
-                        total_mult += total_ops
-
-            elif isinstance(layer, keras.layers.Dense):
-                weights = layer.get_weights()
-                if len(weights) > 0:
-                    kernel = weights[0]
-                    total_ops = kernel.size
-
-                    if variant_type == 'binary':
-                        total_inv += total_ops
-                    elif 'approx' in variant_type:
-                        total_shift += total_ops * n
-                        total_add += total_ops * (n - 1)
-                        total_inv += int(total_ops * 0.1)
-                    else: # 'original'
-                        total_mult += total_ops
-
-        # safer bias addition calculation
-        bias_adds = 0
-        for layer in model.layers:
-            if isinstance(layer, (keras.layers.Conv1D, keras.layers.Dense)) and getattr(layer, "use_bias", False):
-                try:
-                    shape = getattr(layer, "output_shape", None)
-                    if shape is None or not hasattr(shape, "__len__"):
-                        shape = getattr(layer.output, "shape",None)
-                    if shape is not None:
-                        bias_adds += np.prod(shape[1:])
-                except Exception:
-                    continue
-        total_add += int(bias_adds) if bias_adds else 0
-
-        return {
-            "multiplication": total_mult,
-            "inversion": total_inv,
-            "bit_shift": total_shift,
-            "addition": total_add,
-        }
+        """End-to-end operation count for one beat through the feature extractor
+        (conv1-3 + dense128; softmax excluded). Includes MAC additions and
+        ReLU/pool comparisons. Rules are documented in complexity_counts.py."""
+        return count(variant_type)
 
     def _is_power_of_2_weights(self, weights):
         """Check if weights are power of 2 based"""
@@ -204,20 +111,9 @@ class WeightOptimizer:
         return 1
     
     def calculate_cpu_cycles(self, operations):
-        """Calculate CPU cycles based on ARM Cortex-M4F architecture
-            - Multiplication (MUL / VMUL.F32): 1 cycle
-            - Inversion (MVN / EOR): 1 cycle
-            - Bit Shift (LSL / ASR): 1 cycle
-            - Addition (ADD / VADD.F32): 1 cycle
-        """
-        
-        cycles = (
-            operations['multiplication'] * 1 +
-            operations['inversion'] * 1 +
-            operations['bit_shift'] * 1 +
-            operations['addition'] * 1
-        )
-        return cycles
+        """Cycle model used in the paper: multiplication = 3 cycles,
+        addition/subtraction, bit shift, comparison = 1 cycle."""
+        return cycles(operations)
 
     def calculate_memory_footprint(self, model, variant_type='original'):
         total_bytes = 0
@@ -299,23 +195,21 @@ class WeightOptimizer:
             'cpu_cycles': binary_cycles,
             'memory_bytes' : binary_memory
         }
-        
-        for n in [1, 2, 3]:
-            print(f"Creating and evaluating approximate model (n={n})...")
-            approx_model = self.create_approximate_model(n=n)
-            approx_pred = approx_model.predict(X_test, verbose=0)
-            approx_acc = np.mean(np.argmax(approx_pred, axis=1) == y_test)
-            
-            variant_name = f'approx_n{n}'
-            approx_ops = self.count_operations(approx_model, variant_type=variant_name)
-            approx_cycles = self.calculate_cpu_cycles(approx_ops)
-            approx_memory = self.calculate_memory_footprint(approx_model, variant_type='variant_name')
-            
-            results[variant_name] = {
-                'accuracy': approx_acc,
-                'operations': approx_ops,
-                'cpu_cycles': approx_cycles,
-                'memory_bytes' : approx_memory
-            }
-        
+        for rounding in ['round']:
+            for n in [1, 2, 3]:
+                print(f"Creating and evaluating approximate model (n={n}, {rounding})...")
+                approx_model = self.create_approximate_model(n=n, rounding=rounding)
+                approx_pred = approx_model.predict(X_test, verbose=0)
+                approx_acc = np.mean(np.argmax(approx_pred, axis=1) == y_test)
+                cost_key = f'approx_n{n}'                      # same cost for round and floor
+                variant_name = cost_key + ('' if rounding == 'round' else '_floor')
+                approx_ops = self.count_operations(approx_model, variant_type=cost_key)
+                approx_cycles = self.calculate_cpu_cycles(approx_ops)
+                approx_memory = self.calculate_memory_footprint(approx_model, variant_type=cost_key)
+                results[variant_name] = {
+                    'accuracy': approx_acc,
+                    'operations': approx_ops,
+                    'cpu_cycles': approx_cycles,
+                    'memory_bytes': approx_memory
+                }
         return results
